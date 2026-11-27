@@ -70,18 +70,22 @@ func (c *Client) LoginV2WithType(loginType int, email, password, certificate, se
 	return c.callRPC("AuthService", "loginV2", req)
 }
 
+// Logout 请求 LINE 撤销当前访问令牌对应的设备会话。
 func (c *Client) Logout(ctx context.Context) error {
 	resp, err := c.callRPCContext(ctx, "AuthService", "logoutV2")
 	if err != nil {
 		return err
 	}
 	var wrapper struct {
-		Code int `json:"code"`
+		Code *int `json:"code"`
 	}
 	if err := json.Unmarshal(resp, &wrapper); err != nil {
 		return fmt.Errorf("failed to parse logoutV2 response: %w", err)
 	}
-	if wrapper.Code != 0 {
+	if wrapper.Code == nil {
+		return fmt.Errorf("logoutV2 response has no result code")
+	}
+	if *wrapper.Code != 0 {
 		return fmt.Errorf("logoutV2 failed: %s", resp)
 	}
 	return nil
@@ -174,8 +178,13 @@ func (c *Client) GetEncryptedIdentityV3() (*EncryptedIdentityV3, error) {
 }
 
 func (c *Client) GetE2EEGroupSharedKey(chatMid string, groupKeyID int) (*E2EEGroupSharedKey, error) {
+	return c.GetE2EEGroupSharedKeyContext(c.requestContext(), chatMid, groupKeyID)
+}
+
+// GetE2EEGroupSharedKeyContext 支持随账号任务取消正在进行的密钥查询。
+func (c *Client) GetE2EEGroupSharedKeyContext(ctx context.Context, chatMid string, groupKeyID int) (*E2EEGroupSharedKey, error) {
 	// args: [1, chatMid, groupKeyID]
-	resp, err := c.callRPC("TalkService", "getE2EEGroupSharedKey", 1, chatMid, groupKeyID)
+	resp, err := c.callRPCContext(ctx, "TalkService", "getE2EEGroupSharedKey", 1, chatMid, groupKeyID)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +207,12 @@ func (c *Client) GetE2EEGroupSharedKey(chatMid string, groupKeyID int) (*E2EEGro
 }
 
 func (c *Client) GetLastE2EEGroupSharedKey(chatMid string) (*E2EEGroupSharedKey, error) {
-	resp, err := c.callRPC("TalkService", "getLastE2EEGroupSharedKey", 1, chatMid)
+	return c.GetLastE2EEGroupSharedKeyContext(c.requestContext(), chatMid)
+}
+
+// GetLastE2EEGroupSharedKeyContext 让群加密密钥请求随发送请求取消。
+func (c *Client) GetLastE2EEGroupSharedKeyContext(ctx context.Context, chatMid string) (*E2EEGroupSharedKey, error) {
+	resp, err := c.callRPCContext(ctx, "TalkService", "getLastE2EEGroupSharedKey", 1, chatMid)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +236,12 @@ func (c *Client) GetLastE2EEGroupSharedKey(chatMid string) (*E2EEGroupSharedKey,
 
 // NegotiateE2EEPublicKey fetches (or renews) the public key of the person you're talking to (E2EE).
 func (c *Client) NegotiateE2EEPublicKey(mid string) (*E2EEPublicKey, error) {
-	resp, err := c.callRPC("TalkService", "negotiateE2EEPublicKey", mid)
+	return c.NegotiateE2EEPublicKeyContext(c.requestContext(), mid)
+}
+
+// NegotiateE2EEPublicKeyContext 支持独立发送请求取消公钥协商。
+func (c *Client) NegotiateE2EEPublicKeyContext(ctx context.Context, mid string) (*E2EEPublicKey, error) {
+	resp, err := c.callRPCContext(ctx, "TalkService", "negotiateE2EEPublicKey", mid)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +420,12 @@ func parseE2EEPublicKey(rawData []byte) (*E2EEPublicKey, error) {
 }
 
 func (c *Client) GetE2EEPublicKey(mid string, keyVersion, keyID int) (*E2EEPublicKey, error) {
-	resp, err := c.callRPC("TalkService", "getE2EEPublicKey", mid, keyVersion, keyID)
+	return c.GetE2EEPublicKeyContext(c.requestContext(), mid, keyVersion, keyID)
+}
+
+// GetE2EEPublicKeyContext 支持随账号任务取消正在进行的密钥查询。
+func (c *Client) GetE2EEPublicKeyContext(ctx context.Context, mid string, keyVersion, keyID int) (*E2EEPublicKey, error) {
+	resp, err := c.callRPCContext(ctx, "TalkService", "getE2EEPublicKey", mid, keyVersion, keyID)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +445,12 @@ func (c *Client) GetE2EEPublicKey(mid string, keyVersion, keyID int) (*E2EEPubli
 }
 
 func (c *Client) SendMessage(reqSeq int64, msg *Message) (*Message, error) {
-	resp, err := c.callRPC("TalkService", "sendMessage", reqSeq, msg)
+	return c.SendMessageContext(c.requestContext(), reqSeq, msg)
+}
+
+// SendMessageContext 支持独立 Inbox 发送请求随 HTTP 请求取消。
+func (c *Client) SendMessageContext(ctx context.Context, reqSeq int64, msg *Message) (*Message, error) {
+	resp, err := c.callRPCContext(ctx, "TalkService", "sendMessage", reqSeq, msg)
 	if err != nil {
 		return nil, err
 	}
@@ -808,12 +837,17 @@ func (c *Client) GetLastOpRevisionContext(ctx context.Context) (int64, error) {
 
 // this token is used to encrypt images, videos, and files uploaded to LINE's OBS storage
 func (c *Client) AcquireEncryptedAccessToken() (string, error) {
+	return c.acquireEncryptedAccessTokenContext(c.requestContext())
+}
+
+// acquireEncryptedAccessTokenContext 让 OBS 令牌请求随当前媒体操作取消。
+func (c *Client) acquireEncryptedAccessTokenContext(ctx context.Context) (string, error) {
 	if cached, ok := c.OBSTokenCache.get(); ok {
 		return cached, nil
 	}
 
 	// 2 = FeatureType::OBS_Authorization.
-	resp, err := c.callRPC("TalkService", "acquireEncryptedAccessToken", 2)
+	resp, err := c.callRPCContext(ctx, "TalkService", "acquireEncryptedAccessToken", 2)
 	if err != nil {
 		return "", err
 	}
@@ -1079,7 +1113,12 @@ func (c *Client) CreateChat(mids []string, name string, chatType int) (*Chat, er
 // GetLastE2EEPublicKeys fetches the latest E2EE public keys for all members of a chat.
 // Returns a map of member MID → {keyId, keyData}.
 func (c *Client) GetLastE2EEPublicKeys(chatMid string) (map[string]E2EEPeerPublicKey, error) {
-	resp, err := c.callRPC("TalkService", "getLastE2EEPublicKeys", chatMid)
+	return c.GetLastE2EEPublicKeysContext(c.requestContext(), chatMid)
+}
+
+// GetLastE2EEPublicKeysContext 让群加密密钥请求随发送请求取消。
+func (c *Client) GetLastE2EEPublicKeysContext(ctx context.Context, chatMid string) (map[string]E2EEPeerPublicKey, error) {
+	resp, err := c.callRPCContext(ctx, "TalkService", "getLastE2EEPublicKeys", chatMid)
 	if err != nil {
 		return nil, err
 	}
@@ -1105,7 +1144,12 @@ func (c *Client) GetLastE2EEPublicKeys(chatMid string) (map[string]E2EEPeerPubli
 // This must be called after creating a group so that members can decrypt group messages.
 // The LINE API expects 5 positional arguments: keyVersion, chatMid, members, keyIds, encryptedSharedKeys.
 func (c *Client) RegisterE2EEGroupKey(keyVersion int, chatMid string, members []string, keyIds []int, encryptedSharedKeys []string) error {
-	resp, err := c.callRPC("TalkService", "registerE2EEGroupKey", keyVersion, chatMid, members, keyIds, encryptedSharedKeys)
+	return c.RegisterE2EEGroupKeyContext(c.requestContext(), keyVersion, chatMid, members, keyIds, encryptedSharedKeys)
+}
+
+// RegisterE2EEGroupKeyContext 让群加密密钥请求随发送请求取消。
+func (c *Client) RegisterE2EEGroupKeyContext(ctx context.Context, keyVersion int, chatMid string, members []string, keyIds []int, encryptedSharedKeys []string) error {
+	resp, err := c.callRPCContext(ctx, "TalkService", "registerE2EEGroupKey", keyVersion, chatMid, members, keyIds, encryptedSharedKeys)
 	if err != nil {
 		return err
 	}

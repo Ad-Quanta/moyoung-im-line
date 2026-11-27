@@ -5,7 +5,8 @@
 *.db*
 *.log*
 
-/matrix-line*
+/line-inbox
+/data/
 /start
 
 /docs

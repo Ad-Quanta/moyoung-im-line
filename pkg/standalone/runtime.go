@@ -1,0 +1,468 @@
+package standalone
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/beeper/line/pkg/line"
+)
+
+const (
+	stateConnecting     = "CONNECTING"
+	stateConnected      = "CONNECTED"
+	stateDisconnected   = "TRANSIENT_DISCONNECT"
+	stateBadCredentials = "BAD_CREDENTIALS"
+)
+
+var (
+	errReconnect = errors.New("LINE 要求重连")
+	errFullSync  = errors.New("LINE 要求跳过缺口并重连")
+	errRefresh   = errors.New("LINE token 到达刷新时间")
+)
+
+// accountClient 复用 LINE 原生 HTTP 协议，账号运行任务不依赖 Matrix。
+type accountClient interface {
+	GetLastOpRevisionContext(context.Context) (int64, error)
+	ListenSSE(context.Context, int64, func(string, string)) error
+	RefreshAccessTokenContext(context.Context, string) (*line.TokenV3IssueResult, error)
+	GetE2EEPublicKeyContext(context.Context, string, int, int) (*line.E2EEPublicKey, error)
+	GetE2EEGroupSharedKeyContext(context.Context, string, int) (*line.E2EEGroupSharedKey, error)
+}
+
+type accountRuntime struct {
+	ctx     context.Context
+	stop    context.CancelFunc
+	store   *Store
+	push    *InboxPushClient
+	client  func(string) accountClient
+	mu      sync.Mutex
+	closed  bool
+	workers map[string]*accountWorker
+	wg      sync.WaitGroup
+}
+
+type accountWorker struct {
+	generation   string
+	cancel       context.CancelFunc
+	done         chan struct{}
+	wakeDelivery chan struct{}
+	state        atomic.Value
+}
+
+// StartAccounts 在 HTTP 服务启动前恢复账号，并为之后完成的新登录注册运行任务。
+func (s *Server) StartAccounts() error {
+	push, err := NewInboxPushClient(s.cfg.Inbox.PushURL, s.cfg.Inbox.PushSecret)
+	if err != nil {
+		return err
+	}
+	accounts, err := s.store.allAccounts(s.ctx)
+	if err != nil {
+		return err
+	}
+	ctx, stop := context.WithCancel(s.ctx)
+	s.runtime = &accountRuntime{
+		ctx: ctx, stop: stop, store: s.store, push: push,
+		client:  func(token string) accountClient { return line.NewClient(token) },
+		workers: make(map[string]*accountWorker),
+	}
+	for _, account := range accounts {
+		s.runtime.start(account)
+	}
+	return nil
+}
+
+// StopAccounts 取消所有 SSE 和投递请求，在状态库关闭前等待任务退出。
+func (s *Server) StopAccounts() {
+	if s.runtime == nil {
+		return
+	}
+	r := s.runtime
+	r.mu.Lock()
+	r.closed = true
+	r.stop()
+	r.mu.Unlock()
+	r.wg.Wait()
+}
+
+func (r *accountRuntime) start(account Account) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.ctx.Err() != nil {
+		return
+	}
+	previous := r.workers[account.LoginID]
+	if previous != nil {
+		if previous.generation == account.generation {
+			return
+		}
+		previous.cancel()
+	}
+	ctx, cancel := context.WithCancel(r.ctx)
+	worker := &accountWorker{generation: account.generation, cancel: cancel, done: make(chan struct{}), wakeDelivery: make(chan struct{}, 1)}
+	worker.state.Store(stateConnecting)
+	r.workers[account.LoginID] = worker
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		defer close(worker.done)
+		if previous != nil {
+			// 同一 LINE 账号只能有一个活动的操作流和投递任务。
+			<-previous.done
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		deliveryDone := make(chan struct{})
+		go func(account Account) {
+			defer close(deliveryDone)
+			crypto := &inboundCrypto{}
+			defer crypto.close()
+			r.deliverOperations(ctx, account, crypto, worker.wakeDelivery)
+		}(account)
+		r.receive(ctx, worker, account)
+		<-deliveryDone
+	}()
+}
+
+// stopAccount 停止指定代际的收信和投递，等任务退出后才允许读取注销凭据。
+func (r *accountRuntime) stopAccount(account Account) {
+	r.mu.Lock()
+	worker := r.workers[account.LoginID]
+	if worker == nil || worker.generation != account.generation {
+		r.mu.Unlock()
+		return
+	}
+	worker.cancel()
+	r.mu.Unlock()
+	<-worker.done
+	r.mu.Lock()
+	if r.workers[account.LoginID] == worker {
+		delete(r.workers, account.LoginID)
+	}
+	r.mu.Unlock()
+}
+
+func (r *accountRuntime) state(account Account) string {
+	if account.Metadata.SessionInvalidated || account.Metadata.SessionExpired {
+		return stateBadCredentials
+	}
+	r.mu.Lock()
+	worker := r.workers[account.LoginID]
+	r.mu.Unlock()
+	if worker == nil || worker.generation != account.generation {
+		return stateConnecting
+	}
+	return worker.state.Load().(string)
+}
+
+func (r *accountRuntime) receive(ctx context.Context, worker *accountWorker, account Account) {
+	if account.Metadata.SessionInvalidated || account.Metadata.SessionExpired {
+		worker.state.Store(stateBadCredentials)
+		return
+	}
+	var refreshNeeded bool
+	backoff := time.Second
+	for ctx.Err() == nil {
+		refreshNeeded = refreshNeeded || (account.Metadata.RefreshAt > 0 && time.Now().UnixMilli() >= account.Metadata.RefreshAt)
+		var err error
+		switch {
+		case account.Metadata.AccessToken == "" || (refreshNeeded && account.Metadata.RefreshToken == ""):
+			err = r.invalidate(ctx, worker, &account, 0)
+			if err == nil {
+				return
+			}
+		case refreshNeeded:
+			var result *line.TokenV3IssueResult
+			// 使用新 client 刷新，避免响应完成前改变仍被其他请求使用的 token。
+			result, err = r.client(account.Metadata.AccessToken).RefreshAccessTokenContext(ctx, account.Metadata.RefreshToken)
+			if err == nil {
+				account.Metadata.AccessToken = result.AccessToken
+				if result.RefreshToken != "" {
+					account.Metadata.RefreshToken = result.RefreshToken
+				}
+				account.Metadata.RefreshAt = tokenRefreshAt(result.DurationUntilRefreshSec)
+				// 即使刚收到注销取消，也先保存已轮换的凭据，供注销请求使用。
+				writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				err := r.persistCredentials(writeCtx, account)
+				cancel()
+				if err != nil {
+					return
+				}
+				refreshNeeded = false
+				continue
+			}
+			if line.IsLoggedOut(err) || line.IsUnauthorizedStatus(err) {
+				code, _, _ := line.LogoutReason(err)
+				_ = r.invalidate(ctx, worker, &account, code)
+				return
+			}
+		default:
+			started := time.Now()
+			err = r.consume(ctx, worker, account, r.client(account.Metadata.AccessToken))
+			if time.Since(started) > 30*time.Second {
+				backoff = time.Second
+			}
+			switch {
+			case errors.Is(err, errFullSync):
+				worker.state.Store(stateDisconnected)
+				continue
+			case errors.Is(err, errReconnect):
+				worker.state.Store(stateDisconnected)
+			case line.IsLoggedOut(err):
+				code, _, _ := line.LogoutReason(err)
+				_ = r.invalidate(ctx, worker, &account, code)
+				return
+			case errors.Is(err, errRefresh), line.IsAuthError(err):
+				refreshNeeded = true
+			}
+		}
+		if ctx.Err() != nil || errors.Is(err, errSessionReplaced) {
+			return
+		}
+		worker.state.Store(stateDisconnected)
+		if !waitRetry(ctx, backoff) {
+			return
+		}
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
+
+func (r *accountRuntime) invalidate(ctx context.Context, worker *accountWorker, account *Account, code int) error {
+	account.Metadata.SessionInvalidated = true
+	account.Metadata.LogoutCode = code
+	if err := r.persistCredentials(ctx, *account); err != nil {
+		return err
+	}
+	worker.state.Store(stateBadCredentials)
+	return nil
+}
+
+// persistCredentials 重试写入同一份已刷新的凭据，避免本地写入失败后用旧 refresh token 再试。
+func (r *accountRuntime) persistCredentials(ctx context.Context, account Account) error {
+	for {
+		err := r.store.writeCredentials(ctx, account)
+		if err == nil || errors.Is(err, errSessionReplaced) || !waitRetry(ctx, time.Second) {
+			return err
+		}
+	}
+}
+
+func waitRetry(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (r *accountRuntime) consume(ctx context.Context, worker *accountWorker, account Account, client accountClient) error {
+	cursor, err := r.store.readCursor(ctx, account.LoginID)
+	if errors.Is(err, sql.ErrNoRows) {
+		cursor.revision = account.Metadata.OpRevision
+		if cursor.revision <= 0 {
+			cursor.revision, err = client.GetLastOpRevisionContext(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		if err := r.store.writeOperation(ctx, account, cursor.revision, ""); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	stream, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	if account.Metadata.RefreshAt > 0 {
+		refreshTimer := time.AfterFunc(time.Until(time.UnixMilli(account.Metadata.RefreshAt)), func() { cancel(errRefresh) })
+		defer refreshTimer.Stop()
+	}
+	connectTimer := time.AfterFunc(35*time.Second, func() { cancel(context.DeadlineExceeded) })
+	defer connectTimer.Stop()
+	err = client.ListenSSE(stream, cursor.revision, func(event, data string) {
+		if stream.Err() != nil {
+			return
+		}
+		switch event {
+		case line.SSEEventOpen:
+			connectTimer.Stop()
+			worker.state.Store(stateConnected)
+		case "operation":
+			revision, err := r.recordOperation(ctx, worker, account, cursor.revision, data)
+			if err != nil {
+				cancel(err)
+				return
+			}
+			cursor.revision = revision
+		case "talkException":
+			cancel(line.NewSSETalkException(data))
+		case "reconnect":
+			cancel(errReconnect)
+		case "fullSync":
+			cancel(r.recordFullSync(ctx, account, client, data))
+		}
+	})
+	if cause := context.Cause(stream); cause != nil {
+		return cause
+	}
+	return err
+}
+
+func (r *accountRuntime) recordOperation(ctx context.Context, worker *accountWorker, account Account, previous int64, data string) (int64, error) {
+	var operation line.Operation
+	if err := json.Unmarshal([]byte(data), &operation); err != nil {
+		return previous, err
+	}
+	revision, err := operation.Revision.Int64()
+	if err != nil {
+		return previous, err
+	}
+	if revision <= previous {
+		return previous, nil
+	}
+	if !keepInboxOperation(operation) {
+		data = ""
+	}
+	if err := r.store.writeOperation(ctx, account, revision, data); err != nil {
+		return previous, err
+	}
+	notifyDelivery(worker)
+	return revision, nil
+}
+
+// notifyDelivery 唤醒账号投递协程，由 SQLite 队列保存实际工作。
+func notifyDelivery(worker *accountWorker) {
+	select {
+	case worker.wakeDelivery <- struct{}{}:
+	default:
+	}
+}
+
+func (r *accountRuntime) recordFullSync(ctx context.Context, account Account, client accountClient, data string) error {
+	// LINE 要求 fullSync 时直接跳过缺失历史，继续接收当前 revision 之后的新事件。
+	latest, err := client.GetLastOpRevisionContext(ctx)
+	if err != nil {
+		return err
+	}
+	if err := r.store.resetFullSync(ctx, account, latest); err != nil {
+		return err
+	}
+	return errFullSync
+}
+
+func (r *accountRuntime) deliverOperations(ctx context.Context, account Account, crypto *inboundCrypto, wake <-chan struct{}) {
+	for ctx.Err() == nil {
+		revision, payload, err := r.store.nextPendingOperation(ctx, account)
+		if errors.Is(err, sql.ErrNoRows) {
+			// 重试到期的事件无需等待下一条 SSE 消息唤醒。
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-ctx.Done():
+			case <-wake:
+			case <-timer.C:
+			}
+			timer.Stop()
+			continue
+		}
+		if err != nil {
+			waitRetry(ctx, time.Second)
+			continue
+		}
+		var operation line.Operation
+		if json.Unmarshal([]byte(payload), &operation) != nil || !keepInboxOperation(operation) {
+			// 缺少消息标识的损坏记录无法安全投递，清除后继续处理后续消息。
+			log.Printf("LINE 待投递记录无效 revision=%d", revision)
+		} else {
+			message, err := r.convertOperation(ctx, account, crypto, operation)
+			if err == nil {
+				err = r.push.pushRuntimeEvent(ctx, message)
+			}
+			if errors.Is(err, errSessionReplaced) {
+				return
+			}
+			if err != nil {
+				// 延迟单条失败记录，让其他消息继续投递。
+				if err := r.store.deferOperation(ctx, account, revision, time.Now().Add(time.Second)); err != nil {
+					waitRetry(ctx, time.Second)
+				}
+				continue
+			}
+		}
+		if err := r.store.acknowledgeOperation(ctx, account, revision); err != nil {
+			waitRetry(ctx, time.Second)
+		}
+	}
+}
+
+// convertOperation 在投递前完成 E2EE 解密和媒体重下材料提取。
+func (r *accountRuntime) convertOperation(ctx context.Context, account Account, crypto *inboundCrypto, operation line.Operation) (InboxMessage, error) {
+	m := *operation.Message
+	if m.ContentMetadata["ORGCONTP"] == "CALL" || m.ContentMetadata["ORGCONTP"] == "POSTNOTIFICATION" {
+		return basicInboxMessage(account.LoginID, operation), nil
+	}
+	body := strings.TrimSpace(m.Text)
+	if len(m.Chunks) > 0 {
+		// 使用已持久化的最新 token 查询密钥，兼容账号运行期间刷新凭据。
+		current, err := r.store.GetAccount(ctx, account.OwnerID, account.LoginID)
+		if err != nil {
+			return InboxMessage{}, err
+		}
+		if current.generation != account.generation {
+			return InboxMessage{}, errSessionReplaced
+		}
+		body, err = crypto.decrypt(ctx, current, r.client(current.Metadata.AccessToken), operation)
+		if errors.Is(err, errInvalidEncryptedMessage) {
+			return unavailableInboxMessage(account.LoginID, operation, "[LINE 加密消息无法解读]"), nil
+		}
+		if err != nil {
+			return InboxMessage{}, err
+		}
+		body = strings.TrimSpace(body)
+	}
+	if m.ContentType == 1 || m.ContentType == 3 {
+		kind, placeholder := MessageKindImage, "[LINE 图片]"
+		if m.ContentType == 3 {
+			kind, placeholder = MessageKindAudio, "[LINE 音频]"
+		}
+		media, err := inboxMedia(kind, &m, body)
+		if err != nil {
+			return unavailableInboxMessage(account.LoginID, operation, "[LINE 媒体资料无效]"), nil
+		}
+		message := basicInboxMessage(account.LoginID, operation)
+		message.Media, message.MsgKind, message.Body = media, kind, placeholder
+		return message, nil
+	}
+	m.Text = body
+	operation.Message = &m
+	return basicInboxMessage(account.LoginID, operation), nil
+}
+
+// unavailableInboxMessage 保留消息位置，避免把密文或媒体密钥载荷写进正文。
+func unavailableInboxMessage(loginID string, operation line.Operation, body string) InboxMessage {
+	message := basicInboxMessage(loginID, operation)
+	message.MsgKind, message.Body = MessageKindUnknown, body
+	return message
+}
+
+func tokenRefreshAt(raw string) int64 {
+	seconds, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || seconds <= 0 || seconds > (1<<63-1)/int64(time.Second) {
+		return 0
+	}
+	// 提前五分钟刷新，避免操作流刚恢复就撞上过期 token。
+	if seconds > 300 {
+		seconds -= 300
+	}
+	return time.Now().Add(time.Duration(seconds) * time.Second).UnixMilli()
+}

@@ -77,8 +77,10 @@ func (c *Client) requestContext() context.Context {
 }
 
 type OBSDownloadOptions struct {
-	TID    string
-	OBSPop string
+	// MaxBytes 限制下载响应的字节数，零保留旧调用行为。
+	MaxBytes int64
+	TID      string
+	OBSPop   string
 }
 
 type cachedChannelAccessToken struct {
@@ -531,7 +533,11 @@ func (c *Client) ConfirmE2EELogin(verifier, serverPublicKeyB64, encryptedKeyChai
 // postWithHMAC is a small helper for non-standard RPC endpoints that still expect
 // the same headers and HMAC signature as the Talk endpoints.
 func (c *Client) postWithHMAC(fullURL string, body []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(c.requestContext(), "POST", fullURL, bytes.NewBuffer(body))
+	return c.postWithHMACContext(c.requestContext(), fullURL, body)
+}
+
+func (c *Client) postWithHMACContext(ctx context.Context, fullURL string, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", fullURL, bytes.NewBuffer(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -609,6 +615,11 @@ func (c *Client) UploadChatPicture(ctx context.Context, chatMid string, data []b
 }
 
 func (c *Client) RefreshAccessToken(refreshToken string) (*TokenV3IssueResult, error) {
+	return c.RefreshAccessTokenContext(c.requestContext(), refreshToken)
+}
+
+// RefreshAccessTokenContext 在账号退出或被替换时可取消正在进行的刷新。
+func (c *Client) RefreshAccessTokenContext(ctx context.Context, refreshToken string) (*TokenV3IssueResult, error) {
 	url := "https://line-chrome-gw.line-apps.com/api/auth/tokenRefresh"
 
 	reqBody := RefreshAccessTokenRequest{
@@ -621,7 +632,7 @@ func (c *Client) RefreshAccessToken(refreshToken string) (*TokenV3IssueResult, e
 		return nil, fmt.Errorf("failed to marshal refresh request: %w", err)
 	}
 
-	respBytes, err := c.postWithHMAC(url, bodyBytes)
+	respBytes, err := c.postWithHMACContext(ctx, url, bodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -668,14 +679,19 @@ func obsTypeFromSID(sid string) string {
 // UploadOBSPlain uploads plain (non-E2EE) media to a specific OID via the "m" endpoint.
 // obsType should be "image", "video", "audio", or "file".
 func (c *Client) UploadOBSPlain(data []byte, oid string, obsType string) error {
-	obsToken, err := c.AcquireEncryptedAccessToken()
+	return c.UploadOBSPlainContext(c.requestContext(), data, oid, obsType)
+}
+
+// UploadOBSPlainContext 使用消息 ID 上传明文媒体，并随当前请求取消。
+func (c *Client) UploadOBSPlainContext(ctx context.Context, data []byte, oid, obsType string) error {
+	obsToken, err := c.acquireEncryptedAccessTokenContext(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to acquire OBS token: %w", err)
 	}
 
 	url := fmt.Sprintf("%s/r/talk/m/%s", OBSBaseURL, oid)
 
-	req, err := http.NewRequestWithContext(c.requestContext(), "POST", url, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("failed to create OBS request: %w", err)
 	}
@@ -718,8 +734,13 @@ func (c *Client) UploadOBS(data []byte) (string, error) {
 
 // SID: emi (images), emv (videos), ema (audio), emf (files)
 func (c *Client) UploadOBSWithSID(data []byte, sid string) (string, error) {
+	return c.UploadOBSWithSIDContext(c.requestContext(), data, sid)
+}
+
+// UploadOBSWithSIDContext 上传加密媒体并返回 OBS 对象 ID。
+func (c *Client) UploadOBSWithSIDContext(ctx context.Context, data []byte, sid string) (string, error) {
 	// First, acquire the OBS-specific encrypted access token
-	obsToken, err := c.AcquireEncryptedAccessToken()
+	obsToken, err := c.acquireEncryptedAccessTokenContext(ctx)
 	if err != nil {
 		return "", fmt.Errorf("failed to acquire OBS token: %w", err)
 	}
@@ -733,7 +754,7 @@ func (c *Client) UploadOBSWithSID(data []byte, sid string) (string, error) {
 
 	url := fmt.Sprintf("%s/r/talk/%s/reqid-%s", OBSBaseURL, sid, reqID)
 
-	req, err := http.NewRequestWithContext(c.requestContext(), "POST", url, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(data))
 	if err != nil {
 		return "", fmt.Errorf("failed to create OBS request: %w", err)
 	}
@@ -852,6 +873,14 @@ func (c *Client) DownloadOBSWithSIDOptions(ctx context.Context, oid string, mess
 // URL or as a path on the OBS host, and skips object_info.obs and the private
 // OBS authorization header mapper.
 func (c *Client) DownloadOBSPublicResource(ctx context.Context, resource string) ([]byte, error) {
+	return c.DownloadOBSPublicResourceWithLimit(ctx, resource, publicMediaMaxBytes)
+}
+
+// DownloadOBSPublicResourceWithLimit 使用现有公网访问策略并限制响应大小。
+func (c *Client) DownloadOBSPublicResourceWithLimit(ctx context.Context, resource string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 || maxBytes > publicMediaMaxBytes {
+		maxBytes = publicMediaMaxBytes
+	}
 	parsed, err := url.Parse(resource)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse public OBS resource: %w", err)
@@ -875,16 +904,12 @@ func (c *Client) DownloadOBSPublicResource(ctx context.Context, resource string)
 	if err != nil {
 		return nil, fmt.Errorf("public OBS resource request failed: %w", err)
 	}
-	reader := io.Reader(resp.Body)
-	if parsed.IsAbs() {
-		reader = io.LimitReader(resp.Body, publicMediaMaxBytes+1)
-	}
-	body, readErr := io.ReadAll(reader)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	resp.Body.Close()
 	if readErr != nil {
 		return nil, fmt.Errorf("failed to read public OBS resource response: %w", readErr)
 	}
-	if int64(len(body)) > publicMediaMaxBytes {
+	if int64(len(body)) > maxBytes {
 		return nil, ErrOBSObjectTooLarge
 	}
 	switch resp.StatusCode {
@@ -982,7 +1007,7 @@ func (c *Client) downloadOBSWithServiceAndSIDOptions(ctx context.Context, servic
 		obsURL += query
 	}
 
-	obsToken, err := c.AcquireEncryptedAccessToken()
+	obsToken, err := c.acquireEncryptedAccessTokenContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire encrypted access token: %w", err)
 	}
@@ -994,10 +1019,10 @@ func (c *Client) downloadOBSWithServiceAndSIDOptions(ctx context.Context, servic
 		err = c.checkOBSObjectReady(ctx, objectInfoURL, obsToken, messageID)
 		if err == nil {
 			var data []byte
-			data, err = c.downloadOBSObject(ctx, obsURL, obsToken, messageID)
+			data, err = c.downloadOBSObject(ctx, obsURL, obsToken, messageID, opts.MaxBytes)
 			if opts.TID == "original" && HTTPStatusCode(err) == http.StatusNotFound {
 				zerolog.Ctx(ctx).Debug().Msg("Original OBS variant is missing, falling back to the default variant")
-				data, err = c.downloadOBSObject(ctx, objectInfoURL, obsToken, messageID)
+				data, err = c.downloadOBSObject(ctx, objectInfoURL, obsToken, messageID, opts.MaxBytes)
 			}
 			if err == nil {
 				return data, nil
@@ -1063,7 +1088,7 @@ func (c *Client) checkOBSObjectReady(ctx context.Context, obsURL, obsToken, mess
 	}
 }
 
-func (c *Client) downloadOBSObject(ctx context.Context, obsURL, obsToken, messageID string) ([]byte, error) {
+func (c *Client) downloadOBSObject(ctx context.Context, obsURL, obsToken, messageID string, maxBytes int64) ([]byte, error) {
 	req, err := c.newOBSDownloadRequest(ctx, obsURL, obsToken, messageID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create OBS download request: %w", err)
@@ -1072,10 +1097,18 @@ func (c *Client) downloadOBSObject(ctx context.Context, obsURL, obsToken, messag
 	if err != nil {
 		return nil, fmt.Errorf("OBS download request failed: %w", err)
 	}
-	body, readErr := io.ReadAll(resp.Body)
+	// 单独限制对象正文，避免在返回给 Inbox 前无界缓冲。
+	reader := io.Reader(resp.Body)
+	if maxBytes > 0 {
+		reader = io.LimitReader(reader, maxBytes+1)
+	}
+	body, readErr := io.ReadAll(reader)
 	resp.Body.Close()
 	if readErr != nil {
 		return nil, fmt.Errorf("failed to read OBS response body: %w", readErr)
+	}
+	if maxBytes > 0 && int64(len(body)) > maxBytes {
+		return nil, ErrOBSObjectTooLarge
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:

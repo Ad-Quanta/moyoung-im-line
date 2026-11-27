@@ -1,0 +1,7 @@
+listen: "0.0.0.0:29320"
+qr_login: true
+provision:
+  shared_secret: "CHANGE_ME"
+inbox:
+  push_url: "http://im-router:8080/internal/line"
+  push_secret: "CHANGE_ME"

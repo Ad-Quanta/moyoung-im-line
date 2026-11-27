@@ -1,10 +1,36 @@
-version: "3.8"
-
 services:
-    matrix-line:
-        build:
-            context: .
-            dockerfile: Dockerfile
-        volumes:
-            - ./data:/data
-        restart: unless-stopped
+  line-inbox:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: moyoung-im-line:local
+    container_name: moyoung-im-line
+    restart: unless-stopped
+    command: ["-config", "/data/line-inbox.yaml"]
+    environment:
+      # 与 im-router 共用同一 PostgreSQL 连接串。
+      DB_DSN: ${DB_DSN:?请在 .env 设置 DB_DSN}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - type: bind
+        source: ./line-inbox.yaml
+        target: /data/line-inbox.yaml
+        read_only: true
+        bind:
+          # 配置缺失时直接报错，防止 Compose 创建同名目录。
+          create_host_path: false
+    ports:
+      - "127.0.0.1:${LINE_INBOX_HOST_PORT:-29320}:29320"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:29320/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+    networks:
+      - im-net
+
+networks:
+  im-net:
+    external: true
+    name: im-net
