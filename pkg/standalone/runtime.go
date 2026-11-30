@@ -47,6 +47,11 @@ type accountRuntime struct {
 	closed  bool
 	workers map[string]*accountWorker
 	wg      sync.WaitGroup
+
+	// 名称缓存按登录账号隔离，避免每条消息重复请求 LINE。
+	namesMu      sync.Mutex
+	contactNames map[string]map[string]string
+	groupNames   map[string]map[string]string
 }
 
 type accountWorker struct {
@@ -70,8 +75,10 @@ func (s *Server) StartAccounts() error {
 	ctx, stop := context.WithCancel(s.ctx)
 	s.runtime = &accountRuntime{
 		ctx: ctx, stop: stop, store: s.store, push: push,
-		client:  func(token string) accountClient { return line.NewClient(token) },
-		workers: make(map[string]*accountWorker),
+		client:       func(token string) accountClient { return line.NewClient(token) },
+		workers:      make(map[string]*accountWorker),
+		contactNames: make(map[string]map[string]string),
+		groupNames:   make(map[string]map[string]string),
 	}
 	for _, account := range accounts {
 		s.runtime.start(account)
@@ -386,6 +393,7 @@ func (r *accountRuntime) deliverOperations(ctx context.Context, account Account,
 		} else {
 			message, err := r.convertOperation(ctx, account, crypto, operation)
 			if err == nil {
+				r.enrichInboxNames(account, &message)
 				err = r.push.pushRuntimeEvent(ctx, message)
 			}
 			if errors.Is(err, errSessionReplaced) {
@@ -403,6 +411,113 @@ func (r *accountRuntime) deliverOperations(ctx context.Context, account Account,
 			waitRetry(ctx, time.Second)
 		}
 	}
+}
+
+// nameLookupClient 是 LINE 客户端的名称查询能力。运行时保留基础 accountClient 接口，避免影响连接测试替身。
+type nameLookupClient interface {
+	GetContactsV2([]string) (*line.ContactsResponse, error)
+	GetChats([]string, bool, bool) (*line.GetChatsResponse, error)
+}
+
+// enrichInboxNames 在消息投递前补齐联系人和群名称。名称查询失败时保留消息本身，避免影响收信链路。
+func (r *accountRuntime) enrichInboxNames(account Account, message *InboxMessage) {
+	if message == nil {
+		return
+	}
+	client, ok := r.client(account.Metadata.AccessToken).(nameLookupClient)
+	if !ok {
+		return
+	}
+	if message.IsGroup {
+		message.GroupName = r.lookupGroupName(account, client, message.ChatID)
+	} else {
+		// 私聊的会话名称就是对方联系人名称，出站消息也需要按 ChatID 查询对方名称。
+		message.ChatName = r.lookupContactName(account, client, message.ChatID)
+	}
+	contactID := strings.TrimSpace(message.SenderID)
+	if contactID == "" || contactID == account.Metadata.Mid || contactID == account.LoginID {
+		return
+	}
+	message.SenderName = r.lookupContactName(account, client, contactID)
+}
+
+func (r *accountRuntime) lookupContactName(account Account, client nameLookupClient, contactID string) string {
+	contactID = strings.TrimSpace(contactID)
+	if contactID == "" {
+		return ""
+	}
+	if name := r.cachedContactName(account.LoginID, contactID); name != "" {
+		return name
+	}
+	response, err := client.GetContactsV2([]string{contactID})
+	if err != nil {
+		log.Printf("LINE 联系人名称查询失败 login_id=%s contact_id=%s: %v", account.LoginID, contactID, err)
+		return ""
+	}
+	wrapper, found := response.Contacts[contactID]
+	if !found {
+		return ""
+	}
+	name := strings.TrimSpace(wrapper.Contact.EffectiveDisplayName())
+	r.cacheContactName(account.LoginID, contactID, name)
+	return name
+}
+
+func (r *accountRuntime) lookupGroupName(account Account, client nameLookupClient, chatID string) string {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return ""
+	}
+	if name := r.cachedGroupName(account.LoginID, chatID); name != "" {
+		return name
+	}
+	response, err := client.GetChats([]string{chatID}, false, false)
+	if err != nil {
+		log.Printf("LINE 群名称查询失败 login_id=%s chat_id=%s: %v", account.LoginID, chatID, err)
+		return ""
+	}
+	if len(response.Chats) == 0 {
+		return ""
+	}
+	name := strings.TrimSpace(response.Chats[0].ChatName)
+	r.cacheGroupName(account.LoginID, chatID, name)
+	return name
+}
+
+func (r *accountRuntime) cachedContactName(loginID, contactID string) string {
+	r.namesMu.Lock()
+	defer r.namesMu.Unlock()
+	return r.contactNames[loginID][contactID]
+}
+
+func (r *accountRuntime) cacheContactName(loginID, contactID, name string) {
+	if strings.TrimSpace(name) == "" {
+		return
+	}
+	r.namesMu.Lock()
+	defer r.namesMu.Unlock()
+	if r.contactNames[loginID] == nil {
+		r.contactNames[loginID] = make(map[string]string)
+	}
+	r.contactNames[loginID][contactID] = name
+}
+
+func (r *accountRuntime) cachedGroupName(loginID, chatID string) string {
+	r.namesMu.Lock()
+	defer r.namesMu.Unlock()
+	return r.groupNames[loginID][chatID]
+}
+
+func (r *accountRuntime) cacheGroupName(loginID, chatID, name string) {
+	if strings.TrimSpace(name) == "" {
+		return
+	}
+	r.namesMu.Lock()
+	defer r.namesMu.Unlock()
+	if r.groupNames[loginID] == nil {
+		r.groupNames[loginID] = make(map[string]string)
+	}
+	r.groupNames[loginID][chatID] = name
 }
 
 // convertOperation 在投递前完成 E2EE 解密和媒体重下材料提取。

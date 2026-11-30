@@ -41,6 +41,7 @@ func basicInboxMessage(loginID string, op line.Operation) InboxMessage {
 	fromMe := op.Type == 25 || op.Type == 43
 	msg := InboxMessage{LoginID: loginID, ChatID: chatID, ExternalID: m.ID, Direction: "in",
 		SenderID: m.From, IsGroup: m.ToType == 1 || m.ToType == 2,
+		// 名称由运行时通过 LINE 原生接口查询后补齐，这里保留消息基础字段转换.
 		MsgKind: MessageKindUnknown, Body: strings.TrimSpace(m.Text)}
 	if fromMe {
 		msg.Direction = "out"
