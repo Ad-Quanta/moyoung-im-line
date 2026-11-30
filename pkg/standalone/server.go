@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -193,6 +194,8 @@ func (s *Server) advance(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
+		// 记录完成手机验证后的真实失败阶段，便于区分上游验证、账号校验和密钥导出错误。
+		log.Printf("LINE 登录流程失败 process_id=%s step_id=%s: %v", id, a.step.StepID, err)
 		a.cancel()
 		switch {
 		case errors.Is(err, ErrAccountOwner):
