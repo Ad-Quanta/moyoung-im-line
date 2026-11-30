@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -152,6 +153,8 @@ func (a *loginAttempt) waitEmail() (*line.LoginResult, LoginStep, error) {
 	case poll := <-a.emailPoll:
 		a.emailPoll = nil
 		if poll.err != nil {
+			// 保留上游错误返回，同时记录手机验证失败的具体原因。
+			log.Printf("LINE 手机验证失败: %v", poll.err)
 			return nil, LoginStep{}, poll.err
 		}
 		if poll.result == nil || poll.result.AuthToken == "" {
