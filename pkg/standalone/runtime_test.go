@@ -233,3 +233,65 @@ func TestRuntimeDeliveryWaitsForBinding(t *testing.T) {
 		}
 	}
 }
+
+type contactLookupClient struct {
+	fakeAccountClient
+	contacts *line.ContactsResponse
+	calls    atomic.Int32
+}
+
+func (c *contactLookupClient) GetContactsV2([]string) (*line.ContactsResponse, error) {
+	c.calls.Add(1)
+	return c.contacts, nil
+}
+
+func (c *contactLookupClient) GetChats([]string, bool, bool) (*line.GetChatsResponse, error) {
+	return &line.GetChatsResponse{}, nil
+}
+
+// 验证本机联系人备注变更会刷新缓存并推送给 Router，其他 operation 不会触发更新。
+func TestContactNameUpdateOperation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	lookup := &contactLookupClient{contacts: &line.ContactsResponse{Contacts: map[string]line.ContactWrapper{
+		"u-peer": {Contact: line.Contact{DisplayName: "原始名称", DisplayNameOverridden: "新备注"}},
+	}}}
+	var got atomic.Value
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body map[string]string
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || req.URL.Path != "/internal/line/contacts" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		got.Store(body)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer router.Close()
+	push, err := NewInboxPushClient(router.URL+"/internal/line", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := Account{LoginID: "u-self", Metadata: AccountMetadata{Mid: "u-self", AccessToken: "token"}}
+	r := &accountRuntime{ctx: ctx, push: push, client: func(string) accountClient { return lookup },
+		contactNames: map[string]map[string]string{"u-self": {"u-peer": "旧备注"}}}
+	r.syncContactName(account, "u-peer")
+	body, _ := got.Load().(map[string]string)
+	if body["login_id"] != "u-self" || body["contact_id"] != "u-peer" || body["display_name"] != "新备注" || lookup.calls.Load() != 1 {
+		t.Fatalf("contact update = %+v, calls = %d", body, lookup.calls.Load())
+	}
+	if r.cachedContactName("u-self", "u-peer") != "新备注" {
+		t.Fatal("contact cache was not refreshed")
+	}
+	for _, operation := range []line.Operation{
+		{Type: 2, Param1: "u-peer"},
+		{Type: 49, Param1: "u-self"},
+		{Type: 49, Param1: ""},
+	} {
+		if contactIDFromUpdateOperation(account, operation) != "" {
+			t.Fatalf("unexpected contact operation %+v", operation)
+		}
+	}
+	if contactIDFromUpdateOperation(account, line.Operation{Type: 49, Param1: "u-peer"}) != "u-peer" {
+		t.Fatal("contact update operation was not recognized")
+	}
+}

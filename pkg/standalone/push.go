@@ -49,6 +49,32 @@ func normalizeInboxPushBaseURL(raw string) (string, error) {
 	return strings.TrimRight(base, "/"), nil
 }
 
+// pushContactName 把本机联系人备注的最新显示名称提交给 Router。
+// Router 按登录账号和联系人做幂等更新，重复事件不会产生额外记录。
+func (c *InboxPushClient) pushContactName(ctx context.Context, loginID, contactID, displayName string) error {
+	body, err := json.Marshal(map[string]string{
+		"login_id":     strings.TrimSpace(loginID),
+		"contact_id":   strings.TrimSpace(contactID),
+		"display_name": strings.TrimSpace(displayName),
+	})
+	if err != nil {
+		return err
+	}
+	respBody, err := c.postJSON(ctx, c.baseURL+"/contacts", body)
+	if err != nil {
+		return err
+	}
+	var receipt struct {
+		OK      bool   `json:"ok"`
+		Ignored bool   `json:"ignored"`
+		Reason  string `json:"reason"`
+	}
+	if json.Unmarshal(respBody, &receipt) != nil || !receipt.OK || (receipt.Ignored && receipt.Reason != "unknown_login") {
+		return fmt.Errorf("router did not acknowledge the LINE contact update")
+	}
+	return nil
+}
+
 // pushRuntimeEvent 在 router 尚未绑定账号时保留待投递事件。
 func (c *InboxPushClient) pushRuntimeEvent(ctx context.Context, evt InboxMessage) error {
 	body, err := c.postEvent(ctx, evt)
@@ -72,7 +98,12 @@ func (c *InboxPushClient) postEvent(ctx context.Context, evt InboxMessage) ([]by
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/events", bytes.NewReader(body))
+	return c.postJSON(ctx, c.baseURL+"/events", body)
+}
+
+// postJSON 提交内部收件箱请求，并限制响应体大小。
+func (c *InboxPushClient) postJSON(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

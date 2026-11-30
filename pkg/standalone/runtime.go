@@ -344,6 +344,10 @@ func (r *accountRuntime) recordOperation(ctx context.Context, worker *accountWor
 	if err := r.store.writeOperation(ctx, account, revision, data); err != nil {
 		return previous, err
 	}
+	// 先推进 revision，再异步刷新联系人备注，避免 LINE 查询阻塞消息接收。
+	if contactID := contactIDFromUpdateOperation(account, operation); contactID != "" {
+		go r.syncContactName(account, contactID)
+	}
 	notifyDelivery(worker)
 	return revision, nil
 }
@@ -441,6 +445,54 @@ func (r *accountRuntime) enrichInboxNames(account Account, message *InboxMessage
 	message.SenderName = r.lookupContactName(account, client, contactID)
 }
 
+const (
+	// LINE 协议中，49 表示当前登录用户自己的联系人设置发生变更。
+	lineOperationUpdateContact = 49
+)
+
+// syncContactName 重新查询联系人并同步最新显示名称。失败只记录日志。
+func (r *accountRuntime) syncContactName(account Account, contactID string) {
+	client, ok := r.client(account.Metadata.AccessToken).(nameLookupClient)
+	if !ok {
+		return
+	}
+	name := r.refreshContactName(account, client, contactID)
+	if name == "" || r.push == nil {
+		return
+	}
+	if err := r.push.pushContactName(r.ctx, account.LoginID, contactID, name); err != nil {
+		log.Printf("LINE 联系人备注同步失败 login_id=%s contact_id=%s: %v", account.LoginID, contactID, err)
+	}
+}
+
+// contactIDFromUpdateOperation 只接受当前用户修改联系人设置的事件，并排除自己的资料事件。
+func contactIDFromUpdateOperation(account Account, operation line.Operation) string {
+	if operation.Type != lineOperationUpdateContact {
+		return ""
+	}
+	contactID := strings.TrimSpace(operation.Param1)
+	if contactID == "" || contactID == account.LoginID || contactID == account.Metadata.Mid {
+		return ""
+	}
+	return contactID
+}
+
+// refreshContactName 绕过缓存重新查询联系人，确保备注变更后使用最新名称。
+func (r *accountRuntime) refreshContactName(account Account, client nameLookupClient, contactID string) string {
+	response, err := client.GetContactsV2([]string{contactID})
+	if err != nil {
+		log.Printf("LINE 联系人名称查询失败 login_id=%s contact_id=%s: %v", account.LoginID, contactID, err)
+		return ""
+	}
+	wrapper, found := response.Contacts[contactID]
+	if !found {
+		return ""
+	}
+	name := strings.TrimSpace(wrapper.Contact.EffectiveDisplayName())
+	r.replaceContactName(account.LoginID, contactID, name)
+	return name
+}
+
 func (r *accountRuntime) lookupContactName(account Account, client nameLookupClient, contactID string) string {
 	contactID = strings.TrimSpace(contactID)
 	if contactID == "" {
@@ -494,10 +546,19 @@ func (r *accountRuntime) cacheContactName(loginID, contactID, name string) {
 	if strings.TrimSpace(name) == "" {
 		return
 	}
+	r.replaceContactName(loginID, contactID, name)
+}
+
+// replaceContactName 更新或清除单个联系人的内存名称缓存。
+func (r *accountRuntime) replaceContactName(loginID, contactID, name string) {
 	r.namesMu.Lock()
 	defer r.namesMu.Unlock()
 	if r.contactNames[loginID] == nil {
 		r.contactNames[loginID] = make(map[string]string)
+	}
+	if strings.TrimSpace(name) == "" {
+		delete(r.contactNames[loginID], contactID)
+		return
 	}
 	r.contactNames[loginID][contactID] = name
 }
