@@ -6,9 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"
-	_ "image/jpeg"
+	"image/jpeg"
 	_ "image/png"
 	"mime"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
 	"github.com/beeper/line/pkg/e2ee"
@@ -103,6 +105,54 @@ func (m *outboundMedia) prepare(ctx context.Context, account Account, client sen
 	m.oid = oid
 	msg.ContentMetadata["OID"], msg.ContentMetadata["SID"], msg.ContentMetadata["ENC_KM"] = oid, m.sid, m.key
 	msg.ContentMetadata["FILE_SIZE"] = strconv.Itoa(len(encrypted))
+	if msg.ContentType == 1 {
+		// LINE 官方客户端会优先读取主图对应的加密预览图。
+		if err := uploadImagePreview(ctx, client, m.data, oid, m.key, msg); err != nil {
+			// 预览图是官方客户端展示图片消息的组成部分，失败时不发送不完整消息。
+			return fmt.Errorf("LINE 图片预览上传失败: %w", err)
+		}
+	}
+	return nil
+}
+
+// uploadImagePreview 生成并上传 LINE 官方约定的图片预览对象。
+func uploadImagePreview(ctx context.Context, client sendClient, data []byte, oid, keyMaterial string, msg *line.Message) error {
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	bounds := img.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
+	maxDim := 1280
+	thumbWidth, thumbHeight := width, height
+	if width > maxDim || height > maxDim {
+		if width > height {
+			thumbWidth = maxDim
+			thumbHeight = max(1, height*maxDim/width)
+		} else {
+			thumbHeight = maxDim
+			thumbWidth = max(1, width*maxDim/height)
+		}
+	}
+	thumb := img
+	if thumbWidth != width || thumbHeight != height {
+		resized := image.NewRGBA(image.Rect(0, 0, thumbWidth, thumbHeight))
+		draw.CatmullRom.Scale(resized, resized.Bounds(), img, bounds, draw.Over, nil)
+		thumb = resized
+	}
+	var plain bytes.Buffer
+	if err := jpeg.Encode(&plain, thumb, &jpeg.Options{Quality: 60}); err != nil {
+		return err
+	}
+	encrypted, err := e2ee.EncryptFileDataWithKeyMaterial(plain.Bytes(), keyMaterial)
+	if err != nil {
+		return err
+	}
+	if err := client.UploadOBSWithOID(encrypted, oid+"__ud-preview"); err != nil {
+		return err
+	}
+	info, _ := json.Marshal(map[string]int{"width": thumbWidth, "height": thumbHeight})
+	msg.ContentMetadata["MEDIA_THUMB_INFO"] = string(info)
 	return nil
 }
 

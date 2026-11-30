@@ -43,6 +43,7 @@ type sendClient interface {
 	SendMessageContext(context.Context, int64, *line.Message) (*line.Message, error)
 	UploadOBSPlainContext(context.Context, []byte, string, string) error
 	UploadOBSWithSIDContext(context.Context, []byte, string) (string, error)
+	UploadOBSWithOID([]byte, string) error
 	DownloadOBSWithSIDOptions(context.Context, string, string, string, line.OBSDownloadOptions) ([]byte, error)
 	DownloadOBSPublicResourceWithLimit(context.Context, string, int64) ([]byte, error)
 	outboundKeyClient

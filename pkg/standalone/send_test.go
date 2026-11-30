@@ -32,6 +32,7 @@ func (f *fakeSendClient) UploadOBSPlainContext(context.Context, []byte, string, 
 func (f *fakeSendClient) UploadOBSWithSIDContext(context.Context, []byte, string) (string, error) {
 	return "oid-test", nil
 }
+func (f *fakeSendClient) UploadOBSWithOID([]byte, string) error { return nil }
 func (f *fakeSendClient) DownloadOBSWithSIDOptions(context.Context, string, string, string, line.OBSDownloadOptions) ([]byte, error) {
 	return nil, context.Canceled
 }

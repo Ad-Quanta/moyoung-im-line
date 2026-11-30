@@ -19,12 +19,29 @@ func EncryptFileData(plainData []byte) ([]byte, string, error) {
 	if _, err := io.ReadFull(rand.Reader, keyMaterial); err != nil {
 		return nil, "", fmt.Errorf("failed to generate key material: %w", err)
 	}
+	result, err := encryptFileDataWithKey(plainData, keyMaterial)
+	if err != nil {
+		return nil, "", err
+	}
+	return result, base64.StdEncoding.EncodeToString(keyMaterial), nil
+}
 
+// EncryptFileDataWithKeyMaterial 使用已有主媒体密钥加密缩略图。
+// LINE 官方客户端要求主图和预览图共享同一份 key material。
+func EncryptFileDataWithKeyMaterial(plainData []byte, keyMaterialB64 string) ([]byte, error) {
+	keyMaterial, err := base64.StdEncoding.DecodeString(keyMaterialB64)
+	if err != nil || len(keyMaterial) != 32 {
+		return nil, fmt.Errorf("LINE 媒体密钥格式无效")
+	}
+	return encryptFileDataWithKey(plainData, keyMaterial)
+}
+
+func encryptFileDataWithKey(plainData, keyMaterial []byte) ([]byte, error) {
 	// 使用 HKDF 派生 32 字节加密密钥、32 字节认证密钥和 12 字节随机数。
 	kdf := hkdf.New(sha256.New, keyMaterial, nil, []byte("FileEncryption"))
 	derived := make([]byte, 76)
 	if _, err := io.ReadFull(kdf, derived); err != nil {
-		return nil, "", fmt.Errorf("failed to derive keys: %w", err)
+		return nil, fmt.Errorf("failed to derive keys: %w", err)
 	}
 
 	encKey := derived[0:32]
@@ -37,7 +54,7 @@ func EncryptFileData(plainData []byte) ([]byte, string, error) {
 
 	block, err := aes.NewCipher(encKey)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to create AES cipher: %w", err)
+		return nil, fmt.Errorf("failed to create AES cipher: %w", err)
 	}
 
 	stream := cipher.NewCTR(block, counter)
@@ -52,9 +69,7 @@ func EncryptFileData(plainData []byte) ([]byte, string, error) {
 	// LINE 使用密文拼接 32 字节 HMAC 的媒体格式。
 	result := append(encrypted, hmacSum...)
 
-	keyMaterialB64 := base64.StdEncoding.EncodeToString(keyMaterial)
-
-	return result, keyMaterialB64, nil
+	return result, nil
 }
 
 // DecryptFileData 校验 LINE OBS 文件的 HMAC，再解密图片或音频内容。
