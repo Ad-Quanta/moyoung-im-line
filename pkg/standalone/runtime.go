@@ -607,16 +607,18 @@ func (r *accountRuntime) convertOperation(ctx context.Context, account Account, 
 		body = strings.TrimSpace(body)
 	}
 	if m.ContentType == 1 || m.ContentType == 3 {
-		kind, placeholder := MessageKindImage, "[LINE 图片]"
+		kind := MessageKindImage
 		if m.ContentType == 3 {
-			kind, placeholder = MessageKindAudio, "[LINE 音频]"
+			kind = MessageKindAudio
 		}
 		media, err := inboxMedia(kind, &m, body)
 		if err != nil {
 			return unavailableInboxMessage(account.LoginID, operation, "[LINE 媒体资料无效]"), nil
 		}
 		message := basicInboxMessage(account.LoginID, operation)
-		message.Media, message.MsgKind, message.Body = media, kind, placeholder
+		// 媒体信息只通过 Media 字段传递；LINE 图片和音频没有用户说明，
+		// 正文置空，避免把占位文案或解密载荷写进 body。
+		message.Media, message.MsgKind, message.Body = media, kind, ""
 		return message, nil
 	}
 	m.Text = body

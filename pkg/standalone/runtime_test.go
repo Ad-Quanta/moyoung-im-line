@@ -234,6 +234,41 @@ func TestRuntimeDeliveryWaitsForBinding(t *testing.T) {
 	}
 }
 
+// 验证图片和音频只写入媒体字段，正文不携带占位文案或媒体载荷。
+func TestConvertOperationMediaKeepsBodyEmpty(t *testing.T) {
+	r := &accountRuntime{}
+	account := Account{LoginID: "u-self"}
+	for _, tt := range []struct {
+		name        string
+		contentType int
+		metadata    map[string]string
+		kind        MessageKind
+		mimeType    string
+		filename    string
+	}{
+		{"图片", 1, map[string]string{"MEDIA_CONTENT_INFO": `{"category":"original","extension":"png","width":10,"height":20}`}, MessageKindImage, "image/png", "image.png"},
+		{"音频", 3, map[string]string{"DURATION": "1000"}, MessageKindAudio, "audio/mp4", "audio.m4a"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			message := &line.Message{
+				ID: "msg-media", From: "u-peer", To: "u-self", ContentType: tt.contentType,
+				ContentMetadata: tt.metadata, CreatedTime: json.Number("1700000000000"),
+			}
+			got, err := r.convertOperation(context.Background(), account, nil,
+				line.Operation{Type: 26, Message: message})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.MsgKind != tt.kind || got.Body != "" || got.Media == nil {
+				t.Fatalf("媒体消息 = %+v", got)
+			}
+			if got.Media.MimeType != tt.mimeType || got.Media.Filename != tt.filename {
+				t.Fatalf("媒体元数据 = %+v", got.Media)
+			}
+		})
+	}
+}
+
 type contactLookupClient struct {
 	fakeAccountClient
 	contacts *line.ContactsResponse
