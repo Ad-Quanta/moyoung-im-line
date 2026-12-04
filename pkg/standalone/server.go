@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -175,12 +176,29 @@ func (s *Server) advance(w http.ResponseWriter, r *http.Request) {
 	if err == nil && result != nil {
 		var account Account
 		account, err = verifiedAccount(a.ctx, a, result)
+		var previous Account
+		hasPrevious := false
 		if err == nil {
-			// 保存与主动取消使用同一把锁，先完成的一方决定结果。
+			// 保存与主动取消使用同一把锁，账号查询和替换必须在同一临界区内完成。
 			s.mu.Lock()
 			err = a.ctx.Err()
 			if err == nil {
-				err = s.store.saveLogin(a.ctx, &account)
+				previous, err = s.store.GetAccountByLoginID(a.ctx, account.LoginID)
+				if errors.Is(err, sql.ErrNoRows) {
+					err = nil
+				} else if err == nil {
+					hasPrevious = true
+				}
+			}
+			if err == nil && hasPrevious && s.runtime != nil {
+				s.runtime.stopAccount(previous)
+			}
+			if err == nil {
+				if hasPrevious {
+					err = s.store.ReplaceAccount(a.ctx, account)
+				} else {
+					err = s.store.saveLogin(a.ctx, &account)
+				}
 			}
 			if err == nil {
 				delete(s.attempts, id)
@@ -191,8 +209,12 @@ func (s *Server) advance(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			s.mu.Unlock()
+			if err == nil && hasPrevious {
+				go s.logoutPreviousAccount(previous)
+			}
 		}
 	}
+
 	if err != nil {
 		// 记录完成手机验证后的真实失败阶段，便于区分上游验证、账号校验和密钥导出错误。
 		log.Printf("LINE 登录流程失败 process_id=%s step_id=%s: %v", id, a.step.StepID, err)
@@ -210,6 +232,30 @@ func (s *Server) advance(w http.ResponseWriter, r *http.Request) {
 	next.LoginID = id
 	a.step = next
 	writeJSON(w, http.StatusOK, next)
+}
+
+// logoutPreviousAccount 只使用旧设备凭据注销，失败不影响新设备登录。
+func (s *Server) logoutPreviousAccount(account Account) {
+	ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
+	defer cancel()
+	if account.Metadata.AccessToken == "" {
+		return
+	}
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		err := s.logoutClient(account.Metadata.AccessToken).Logout(ctx)
+		if err == nil || line.IsLoggedOut(err) || line.HTTPStatusCode(err) == http.StatusUnauthorized {
+			return
+		}
+		log.Printf("LINE 旧设备注销重试失败 status=%d", line.HTTPStatusCode(err))
+		select {
+		case <-ctx.Done():
+			log.Printf("LINE 旧设备注销重试超时")
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // findAttempt 必须在持有 s.mu 时调用，结束的流程不可继续访问。

@@ -132,6 +132,50 @@ func (s *Store) saveLogin(ctx context.Context, account *Account) error {
 	return nil
 }
 
+// GetAccountByLoginID 按 LINE 账号 ID 查找当前记录，用于新设备替换旧设备。
+func (s *Store) GetAccountByLoginID(ctx context.Context, loginID string) (Account, error) {
+	var account Account
+	var metadata string
+	err := s.db.QueryRowContext(ctx, `
+        SELECT login_id, owner_id, display_name, metadata, updated_at, session_generation
+        FROM line_accounts WHERE login_id = $1`, loginID).Scan(
+		&account.LoginID, &account.OwnerID, &account.DisplayName, &metadata, &account.UpdatedAt, &account.generation)
+	if err != nil {
+		return Account{}, err
+	}
+	if err := json.Unmarshal([]byte(metadata), &account.Metadata); err != nil {
+		return Account{}, fmt.Errorf("解码 LINE 账号状态: %w", err)
+	}
+	return account, nil
+}
+
+// ReplaceAccount 用新设备记录原子替换同一 LINE 账号的旧绑定。
+func (s *Store) ReplaceAccount(ctx context.Context, account Account) error {
+	generation := rand.Text()
+	if strings.TrimSpace(account.LoginID) == "" || strings.TrimSpace(account.OwnerID) == "" {
+		return errors.New("login_id 和 owner_id 不能为空")
+	}
+	metadata, err := json.Marshal(account.Metadata)
+	if err != nil {
+		return fmt.Errorf("编码 LINE 账号状态: %w", err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `DELETE FROM line_accounts WHERE login_id = $1`, account.LoginID); err != nil {
+		return fmt.Errorf("删除旧 LINE 账号: %w", err)
+	}
+	if _, err = tx.ExecContext(ctx, `
+        INSERT INTO line_accounts (login_id, owner_id, display_name, metadata, updated_at, session_generation)
+        VALUES ($1, $2, $3, $4, $5, $6)`,
+		account.LoginID, account.OwnerID, account.DisplayName, string(metadata), time.Now().UTC(), generation); err != nil {
+		return fmt.Errorf("保存新 LINE 账号: %w", err)
+	}
+	return tx.Commit()
+}
+
 // GetAccount 读取指定绑定下的账号，使用 sql.ErrNoRows 表示绑定下没有该账号。
 func (s *Store) GetAccount(ctx context.Context, ownerID, loginID string) (Account, error) {
 	var account Account
