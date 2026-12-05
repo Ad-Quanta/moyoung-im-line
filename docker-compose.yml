@@ -6,10 +6,17 @@ services:
     image: moyoung-im-line:local
     container_name: moyoung-im-line
     restart: unless-stopped
+    # 集中加载同机主仓 moyoung-im 的 OTEL 配置。
+    # required: false 表示没有该文件时跳过，Compose 不会因缺少 env 文件而失败（OTLP 自动关闭）。
+    env_file:
+      - path: ../moyoung-im/runtime-config/otel.env
+        required: false
     command: ["-config", "/data/line-inbox.yaml"]
     environment:
       # 与 im-router 共用同一 PostgreSQL 连接串。
       DB_DSN: ${DB_DSN:?请在 .env 设置 DB_DSN}
+      # OTLP 配置统一来自主仓 runtime-config/otel.env；这里只固定服务名。
+      OTEL_SERVICE_NAME: moyoung-im-line
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
