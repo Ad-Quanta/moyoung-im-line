@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -88,25 +89,26 @@ func accessLogMiddleware(rt *telemetry.Runtime) func(http.Handler) http.Handler 
 				}
 			}
 
+			requestID := telemetry.RequestIDFromContext(ctx)
+			traceID, spanID := telemetry.TraceIDsFromContext(ctx)
+			durationMs := time.Since(start).Milliseconds()
+			body := fmt.Sprintf("http request method=%s route=%s path=%s status=%d duration_ms=%d request_id=%s trace_id=%s span_id=%s",
+				r.Method, route, r.URL.Path, status, durationMs, requestID, traceID, spanID)
 			severity, level := ologs.INFO, zerolog.InfoLevel
 			if status >= 500 {
 				severity, level = ologs.ERROR, zerolog.ErrorLevel
 			}
-			if rt != nil && rt.LogsEnabled() && rt.Accepts(level) {
-				// 不记录请求体与请求头，避免把账号密码、Token 写进日志系统。
-				rt.Emit(ctx, "http request", severity,
+			if rt != nil && rt.Accepts(level) {
+				// OTLP Body 使用与命令行相同的访问日志文本，同时保留结构化属性便于检索。
+				rt.Emit(ctx, body, severity,
 					attribute.String("http.method", r.Method),
 					attribute.String("http.route", route),
 					attribute.String("http.path", r.URL.Path),
 					attribute.Int("http.status", status),
-					attribute.Int64("duration_ms", time.Since(start).Milliseconds()),
+					attribute.Int64("duration_ms", durationMs),
 				)
 			}
-			requestID := telemetry.RequestIDFromContext(ctx)
-			traceID, spanID := telemetry.TraceIDsFromContext(ctx)
-			// 本地保持 Plain 文本风格；结构化字段已经单独推送到 OTLP，这里不能重复推送。
-			logger.LocalPrintf("http request method=%s route=%s path=%s status=%d duration_ms=%d request_id=%s trace_id=%s span_id=%s",
-				r.Method, route, r.URL.Path, status, time.Since(start).Milliseconds(), requestID, traceID, spanID)
+			logger.LocalPrintf("%s", body)
 		})
 	}
 }

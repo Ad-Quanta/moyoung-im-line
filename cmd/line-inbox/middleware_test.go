@@ -101,7 +101,7 @@ func TestAccessLogCarriesRequestIDAndTraceID(t *testing.T) {
 		t.Fatalf("未收到 /v1/traces 请求，实际计数: %v", collector.requests)
 	}
 	joined := bytes.Join(collector.logs, nil)
-	for _, want := range []string{"req-line-1", "trace_id", "http request", "http.route"} {
+	for _, want := range []string{"req-line-1", "trace_id", "http request method=POST", "route=/_matrix/provision/v3/inbox/send/{loginID}", "path=/_matrix/provision/v3/inbox/send/abc", "status=204", "http.route"} {
 		if !bytes.Contains(joined, []byte(want)) {
 			t.Fatalf("OTLP 访问日志缺少 %q: %q", want, string(joined))
 		}

@@ -65,10 +65,10 @@ func (s *ZerologSink) forward(level zerolog.Level, p []byte) {
 }
 
 func (s *ZerologSink) emit(level zerolog.Level, decoded zerologLine, raw []byte) {
-	body := decoded.message
+	// Body 与本地 docker 日志一致：推送 zerolog 的整行 JSON，而不是只取 message 字段。
+	body := string(bytes.TrimSpace(raw))
 	if body == "" {
-		// 没有 message 字段时退化为整行 JSON，保证日志不会丢失。
-		body = string(bytes.TrimSpace(raw))
+		body = decoded.message
 	}
 	s.rt.EmitRecordAt(nil, decoded.at, body, severityFromZerolog(level), decoded.attrs)
 }
@@ -167,4 +167,3 @@ func severityFromZerolog(level zerolog.Level) ologs.SeverityNumber {
 		return ologs.INFO
 	}
 }
-
