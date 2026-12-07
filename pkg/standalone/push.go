@@ -15,23 +15,17 @@ import (
 // push_url 可以配置成 http://host/internal/line 或带 /events 结尾的地址。
 type InboxPushClient struct {
 	baseURL    string
-	secret     string
 	httpClient *http.Client
 }
 
 // NewInboxPushClient 创建 LINE 到 router 的收件箱客户端。
-func NewInboxPushClient(pushURL, secret string) (*InboxPushClient, error) {
+func NewInboxPushClient(pushURL string) (*InboxPushClient, error) {
 	baseURL, err := normalizeInboxPushBaseURL(pushURL)
 	if err != nil {
 		return nil, err
 	}
-	secret = strings.TrimSpace(secret)
-	if secret == "" {
-		return nil, fmt.Errorf("inbox_push_secret 不能为空")
-	}
 	return &InboxPushClient{
 		baseURL:    baseURL,
-		secret:     secret,
 		httpClient: &http.Client{Timeout: 15 * time.Second},
 	}, nil
 }
@@ -108,7 +102,6 @@ func (c *InboxPushClient) postJSON(ctx context.Context, endpoint string, body []
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.secret)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

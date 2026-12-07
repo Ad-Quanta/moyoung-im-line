@@ -3,7 +3,6 @@ package standalone
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -55,11 +54,7 @@ func (s *Server) Handler() http.Handler {
 	provision.HandleFunc("POST /inbox/download/{loginID}", s.downloadInbox)
 	provision.HandleFunc("POST /logout/all", s.logoutAll)
 	mux.Handle(provisionPath+"/", http.StripPrefix(provisionPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.Provision.SharedSecret)) != 1 {
-			writeError(w, http.StatusUnauthorized, "无效的 provision 凭据")
-			return
-		}
+		// 内网入口仍按绑定键执行业务校验。
 		owner := r.URL.Query().Get("user_id")
 		if strings.TrimSpace(owner) == "" {
 			writeError(w, http.StatusBadRequest, "缺少 user_id")

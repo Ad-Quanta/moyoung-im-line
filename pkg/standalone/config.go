@@ -17,21 +17,13 @@ type Config struct {
 	DatabaseDSN    string `yaml:"-"`
 	DatabaseSchema string `yaml:"database_schema"`
 
-	QRLogin bool `yaml:"qr_login"`
-
-	Provision ProvisionConfig `yaml:"provision"`
-	Inbox     InboxConfig     `yaml:"inbox"`
-}
-
-// ProvisionConfig 保存独立 provision HTTP 的鉴权配置。
-type ProvisionConfig struct {
-	SharedSecret string `yaml:"shared_secret"`
+	QRLogin bool        `yaml:"qr_login"`
+	Inbox   InboxConfig `yaml:"inbox"`
 }
 
 // InboxConfig 保存 router 收件箱推送配置。
 type InboxConfig struct {
-	PushURL    string `yaml:"push_url"`
-	PushSecret string `yaml:"push_secret"`
+	PushURL string `yaml:"push_url"`
 }
 
 // LoadConfig 从独立 YAML 文件读取配置并执行启动前校验。
@@ -70,15 +62,9 @@ func (c Config) Validate() error {
 	if err := validateSchema(c.DatabaseSchema); err != nil {
 		return fmt.Errorf("database_schema: %w", err)
 	}
-	if strings.TrimSpace(c.Provision.SharedSecret) == "" {
-		return fmt.Errorf("provision.shared_secret 不能为空")
-	}
 	pushURL, err := url.Parse(strings.TrimSpace(c.Inbox.PushURL))
 	if err != nil || pushURL.Hostname() == "" || (pushURL.Scheme != "http" && pushURL.Scheme != "https") || pushURL.User != nil || pushURL.RawQuery != "" || pushURL.Fragment != "" {
 		return fmt.Errorf("inbox.push_url 必须是有效的 HTTP 或 HTTPS 地址")
-	}
-	if strings.TrimSpace(c.Inbox.PushSecret) == "" {
-		return fmt.Errorf("inbox.push_secret 不能为空")
 	}
 	return nil
 }

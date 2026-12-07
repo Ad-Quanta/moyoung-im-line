@@ -65,14 +65,13 @@ func TestInboxTextSendOwnershipAndScope(t *testing.T) {
 	if err := store.SaveAccount(ctx, account); err != nil {
 		t.Fatal(err)
 	}
-	server := NewServer(ctx, Config{Provision: ProvisionConfig{SharedSecret: "secret"}}, store)
+	server := NewServer(ctx, Config{}, store)
 	client := &fakeSendClient{}
 	server.sendClient = func(string) sendClient { return client }
 	handler := server.Handler()
 
 	request := func(owner, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/_matrix/provision/v3/inbox/send/u-self?user_id="+owner, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer secret")
 		resp := httptest.NewRecorder()
 		handler.ServeHTTP(resp, req)
 		return resp

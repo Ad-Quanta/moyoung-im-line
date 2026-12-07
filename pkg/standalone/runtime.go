@@ -64,7 +64,7 @@ type accountWorker struct {
 
 // StartAccounts 在 HTTP 服务启动前恢复账号，并为之后完成的新登录注册运行任务。
 func (s *Server) StartAccounts() error {
-	push, err := NewInboxPushClient(s.cfg.Inbox.PushURL, s.cfg.Inbox.PushSecret)
+	push, err := NewInboxPushClient(s.cfg.Inbox.PushURL)
 	if err != nil {
 		return err
 	}

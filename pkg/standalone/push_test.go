@@ -33,7 +33,7 @@ func TestNormalizeInboxPushBaseURL(t *testing.T) {
 func TestPushContactName(t *testing.T) {
 	var got map[string]string
 	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path != "/internal/line/contacts" || req.Header.Get("Authorization") != "Bearer secret" {
+		if req.URL.Path != "/internal/line/contacts" || req.Header.Get("Authorization") != "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -44,7 +44,7 @@ func TestPushContactName(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer router.Close()
-	client, err := NewInboxPushClient(router.URL+"/internal/line/contacts", "secret")
+	client, err := NewInboxPushClient(router.URL + "/internal/line/contacts")
 	if err != nil {
 		t.Fatal(err)
 	}

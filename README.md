@@ -23,7 +23,7 @@ go test ./...
 
 ## Docker
 
-复制 `line-inbox.yaml.example` 为 `line-inbox.yaml`，将两处密钥设为 im-router 实际使用的 `bridges.provision_secret`。Compose 复用 router 所在的 `im-net`，服务地址是 `http://line-inbox:29320`。使用主仓部署时，由主仓 Compose 管理容器。
+复制 `line-inbox.yaml.example` 为 `line-inbox.yaml`。Compose 复用 router 所在的 `im-net`，服务地址是 `http://line-inbox:29320`。使用主仓部署时，由主仓 Compose 管理容器。
 
 ```bash
 docker compose up --build -d

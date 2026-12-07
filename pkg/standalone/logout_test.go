@@ -77,17 +77,13 @@ func TestLogoutAllCleansBindingAndRetriesFailedAccount(t *testing.T) {
 	server.attempts["owner-try"] = &loginAttempt{owner: "owner", ctx: ownerCtx, cancel: cancelOwner}
 	server.attempts["other-try"] = &loginAttempt{owner: "other", ctx: otherCtx, cancel: cancelOther}
 	handler := server.Handler()
-	logout := func(secret string) int {
+	logout := func() int {
 		request := httptest.NewRequest(http.MethodPost, provisionPath+"/logout/all?user_id=owner", nil)
-		request.Header.Set("Authorization", "Bearer "+secret)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
 		return response.Code
 	}
-	if status := logout("wrong"); status != http.StatusUnauthorized {
-		t.Fatalf("未授权状态码 %d", status)
-	}
-	if status := logout("secret"); status != http.StatusBadGateway {
+	if status := logout(); status != http.StatusBadGateway {
 		t.Fatalf("首次注销状态码 %d", status)
 	}
 	if ownerCtx.Err() == nil || otherCtx.Err() != nil {
@@ -101,7 +97,7 @@ func TestLogoutAllCleansBindingAndRetriesFailedAccount(t *testing.T) {
 		t.Fatalf("重试凭据未保存: %v", err)
 	}
 	for range 2 {
-		if status := logout("secret"); status != http.StatusOK {
+		if status := logout(); status != http.StatusOK {
 			t.Fatalf("重试注销状态码 %d", status)
 		}
 	}
@@ -150,7 +146,6 @@ func TestLogoutStopsRuntimeBeforeRevokingCredentials(t *testing.T) {
 		return stubLogoutClient{logout: func() error { return nil }}
 	}
 	request := httptest.NewRequest(http.MethodPost, provisionPath+"/logout/all?user_id=owner", nil)
-	request.Header.Set("Authorization", "Bearer secret")
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusOK || len(server.runtime.workers) != 0 {

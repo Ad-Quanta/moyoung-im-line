@@ -184,7 +184,7 @@ func TestRuntimeDeliveryWaitsForBinding(t *testing.T) {
 	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		count := requests.Add(1)
 		var msg InboxMessage
-		if err := json.NewDecoder(req.Body).Decode(&msg); err != nil || req.URL.Path != "/internal/line/events" || req.Header.Get("Authorization") != "Bearer secret" {
+		if err := json.NewDecoder(req.Body).Decode(&msg); err != nil || req.URL.Path != "/internal/line/events" || req.Header.Get("Authorization") != "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -196,7 +196,7 @@ func TestRuntimeDeliveryWaitsForBinding(t *testing.T) {
 		received <- msg
 	}))
 	defer router.Close()
-	push, err := NewInboxPushClient(router.URL+"/internal/line", "secret")
+	push, err := NewInboxPushClient(router.URL + "/internal/line")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestContactNameUpdateOperation(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer router.Close()
-	push, err := NewInboxPushClient(router.URL+"/internal/line", "secret")
+	push, err := NewInboxPushClient(router.URL + "/internal/line")
 	if err != nil {
 		t.Fatal(err)
 	}
