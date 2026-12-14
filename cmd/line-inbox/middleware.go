@@ -95,8 +95,12 @@ func accessLogMiddleware(rt *telemetry.Runtime) func(http.Handler) http.Handler 
 			body := fmt.Sprintf("http request method=%s route=%s path=%s status=%d duration_ms=%d request_id=%s trace_id=%s span_id=%s",
 				r.Method, route, r.URL.Path, status, durationMs, requestID, traceID, spanID)
 			severity, level := ologs.INFO, zerolog.InfoLevel
+			quietSuccess := status < 400 && (r.URL.Path == "/_matrix/provision/v3/whoami" || r.URL.Path == "/health")
 			if status >= 500 {
 				severity, level = ologs.ERROR, zerolog.ErrorLevel
+			} else if quietSuccess {
+				// 自动状态探测和容器健康检查的成功请求量较大，降为 Debug 避免污染 Info 日志。
+				severity, level = ologs.DEBUG, zerolog.DebugLevel
 			}
 			if rt != nil && rt.Accepts(level) {
 				// OTLP Body 使用与命令行相同的访问日志文本，同时保留结构化属性便于检索。
@@ -108,7 +112,10 @@ func accessLogMiddleware(rt *telemetry.Runtime) func(http.Handler) http.Handler 
 					attribute.Int64("duration_ms", durationMs),
 				)
 			}
-			logger.LocalPrintf("%s", body)
+			if !quietSuccess {
+				// 低噪声成功探测只保留在 Debug/OTLP，避免本地 stdout 持续刷屏。
+				logger.LocalPrintf("%s", body)
+			}
 		})
 	}
 }
