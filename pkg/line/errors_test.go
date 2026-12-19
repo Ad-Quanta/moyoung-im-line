@@ -74,6 +74,8 @@ func TestIsUnauthorizedStatus(t *testing.T) {
 		errors.New("API error 403: forbidden"),
 		errors.New("HTTP 401: unauthorized"),
 		errors.New("HTTP 403: forbidden"),
+		errors.New("server returned error 401"),
+		errors.New("server returned error 403"),
 		errors.New("SSE error: 401"),
 		errors.New("SSE error: 403"),
 		errors.New("OBS upload failed (401): unauthorized"),

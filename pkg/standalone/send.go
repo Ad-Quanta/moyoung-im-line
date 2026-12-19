@@ -49,6 +49,23 @@ type sendClient interface {
 	outboundKeyClient
 }
 
+// invalidateSendAccount 处理发送阶段确认的认证失效，并持久化 BAD_CREDENTIALS。
+// 使用独立超时，避免原请求被取消后状态写入也被一并取消。
+func (s *Server) invalidateSendAccount(account Account, err error) error {
+	if !line.IsAuthError(err) {
+		return nil
+	}
+	code, _, _ := line.LogoutReason(err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if s.runtime != nil {
+		return s.runtime.invalidateAccount(ctx, account, code)
+	}
+	account.Metadata.SessionInvalidated = true
+	account.Metadata.LogoutCode = code
+	return s.store.writeCredentials(ctx, account)
+}
+
 // sendInbox 校验绑定归属，发送文本、图片或语音并结算发送记录。
 func (s *Server) sendInbox(w http.ResponseWriter, r *http.Request) {
 	loginID := strings.TrimSpace(r.PathValue("loginID"))
@@ -100,10 +117,26 @@ func (s *Server) sendInbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := media.prepare(r.Context(), account, client, message); err != nil {
+			if line.IsAuthError(err) {
+				if invalidateErr := s.invalidateSendAccount(account, err); invalidateErr != nil {
+					writeJSON(w, http.StatusBadGateway, inboxSendResponse{Error: "LINE 登录已失效，且保存失效状态失败"})
+					return
+				}
+				writeJSON(w, http.StatusBadGateway, inboxSendResponse{Error: "LINE 登录已失效，请重新绑定"})
+				return
+			}
 			writeJSON(w, http.StatusBadGateway, inboxSendResponse{Error: err.Error()})
 			return
 		}
 	} else if err := encryptOutboundText(r.Context(), account, client, message); err != nil {
+		if line.IsAuthError(err) {
+			if invalidateErr := s.invalidateSendAccount(account, err); invalidateErr != nil {
+				writeJSON(w, http.StatusBadGateway, inboxSendResponse{Error: "LINE 登录已失效，且保存失效状态失败"})
+				return
+			}
+			writeJSON(w, http.StatusBadGateway, inboxSendResponse{Error: "LINE 登录已失效，请重新绑定"})
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, inboxSendResponse{Error: "LINE 文本加密准备失败"})
 		return
 	}
@@ -116,7 +149,14 @@ func (s *Server) sendInbox(w http.ResponseWriter, r *http.Request) {
 	if err != nil || sent == nil || strings.TrimSpace(sent.ID) == "" {
 		status := "unknown"
 		publicError := "LINE 发送结果未知"
-		if line.IsAuthError(err) || line.IsE2EEReceiverKeyRejected(err) || line.IsGroupKeyNotRegisteredError(err) {
+		if line.IsAuthError(err) {
+			if invalidateErr := s.invalidateSendAccount(account, err); invalidateErr != nil {
+				publicError = "LINE 登录已失效，且保存失效状态失败"
+			} else {
+				publicError = "LINE 登录已失效，请重新绑定"
+			}
+			status = "rejected"
+		} else if line.IsE2EEReceiverKeyRejected(err) || line.IsGroupKeyNotRegisteredError(err) {
 			status = "rejected"
 			publicError = "LINE 拒绝发送，请检查登录或加密密钥"
 		}

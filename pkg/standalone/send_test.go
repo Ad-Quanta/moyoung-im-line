@@ -20,6 +20,7 @@ type fakeSendClient struct {
 	sequence int64
 	peer     *line.E2EEPublicKey
 	keyErr   error
+	sendErr  error
 }
 
 func (f *fakeSendClient) NegotiateE2EEPublicKeyContext(context.Context, string) (*line.E2EEPublicKey, error) {
@@ -41,6 +42,9 @@ func (f *fakeSendClient) DownloadOBSPublicResourceWithLimit(context.Context, str
 }
 
 func (f *fakeSendClient) SendMessageContext(_ context.Context, reqSeq int64, msg *line.Message) (*line.Message, error) {
+	if f.sendErr != nil {
+		return nil, f.sendErr
+	}
 	if reqSeq <= 0 || reqSeq >= 1_000_000_000 || msg.Text != "hello" || msg.To != "u-peer" || msg.ToType != 0 || msg.ContentType != 0 {
 		return nil, context.Canceled
 	}
@@ -93,6 +97,68 @@ func TestInboxTextSendOwnershipAndScope(t *testing.T) {
 	stored := ""
 	if err := store.db.QueryRowContext(ctx, `SELECT message_id FROM line_send_attempts WHERE login_id = $1 AND request_sequence = $2 AND status = 'sent'`, account.LoginID, client.sequence).Scan(&stored); err != nil || stored != out.MessageID {
 		t.Fatalf("stored result = %q, err = %v", stored, err)
+	}
+}
+
+// 验证发送阶段收到认证错误后，会持久化账号失效状态，供 whoami 和 router 轮询读取。
+func TestSendInboxUnauthorizedInvalidatesAccount(t *testing.T) {
+	ctx := t.Context()
+	store, err := openTestStore(t, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	account := Account{LoginID: "u-self", OwnerID: "binding", Metadata: AccountMetadata{AccessToken: "token", NoE2EE: true}}
+	if err := store.SaveAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(ctx, Config{}, store)
+	server.sendClient = func(string) sendClient {
+		return &fakeSendClient{sendErr: errors.New("server returned error 401")}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/_matrix/provision/v3/inbox/send/u-self?user_id=binding", strings.NewReader(`{"chat_id":"u-peer","type":"text","body":"hello"}`))
+	resp := httptest.NewRecorder()
+	server.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusBadGateway {
+		t.Fatalf("unauthorized send status = %d, body = %s", resp.Code, resp.Body.String())
+	}
+	updated, err := store.GetAccount(ctx, account.OwnerID, account.LoginID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated.Metadata.SessionInvalidated {
+		t.Fatalf("account was not invalidated, metadata = %+v", updated.Metadata)
+	}
+}
+
+// 验证 420 属于发送失败，不会把账号误判为认证失效。
+func TestSendInboxRateLimitDoesNotInvalidateAccount(t *testing.T) {
+	ctx := t.Context()
+	store, err := openTestStore(t, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	account := Account{LoginID: "u-self", OwnerID: "binding", Metadata: AccountMetadata{AccessToken: "token", NoE2EE: true}}
+	if err := store.SaveAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(ctx, Config{}, store)
+	server.sendClient = func(string) sendClient {
+		return &fakeSendClient{sendErr: errors.New("server returned error 420")}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/_matrix/provision/v3/inbox/send/u-self?user_id=binding", strings.NewReader(`{"chat_id":"u-peer","type":"text","body":"hello"}`))
+	resp := httptest.NewRecorder()
+	server.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusBadGateway {
+		t.Fatalf("rate limit send status = %d, body = %s", resp.Code, resp.Body.String())
+	}
+	updated, err := store.GetAccount(ctx, account.OwnerID, account.LoginID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Metadata.SessionInvalidated {
+		t.Fatalf("rate limit incorrectly invalidated account, metadata = %+v", updated.Metadata)
 	}
 }
 

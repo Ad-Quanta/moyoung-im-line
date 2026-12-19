@@ -55,11 +55,12 @@ type accountRuntime struct {
 }
 
 type accountWorker struct {
-	generation   string
-	cancel       context.CancelFunc
-	done         chan struct{}
-	wakeDelivery chan struct{}
-	state        atomic.Value
+	generation     string
+	cancel         context.CancelFunc
+	done           chan struct{}
+	wakeDelivery   chan struct{}
+	state          atomic.Value
+	disconnectedAt atomic.Int64 // 记录连续 TRANSIENT_DISCONNECT 的起始时间
 }
 
 // StartAccounts 在 HTTP 服务启动前恢复账号，并为之后完成的新登录注册运行任务。
@@ -114,7 +115,7 @@ func (r *accountRuntime) start(account Account) {
 	}
 	ctx, cancel := context.WithCancel(r.ctx)
 	worker := &accountWorker{generation: account.generation, cancel: cancel, done: make(chan struct{}), wakeDelivery: make(chan struct{}, 1)}
-	worker.state.Store(stateConnecting)
+	worker.setState(stateConnecting)
 	r.workers[account.LoginID] = worker
 	r.wg.Add(1)
 	go func() {
@@ -157,22 +158,48 @@ func (r *accountRuntime) stopAccount(account Account) {
 	r.mu.Unlock()
 }
 
-func (r *accountRuntime) state(account Account) string {
+// setState 更新 worker 状态，并记录临时断线的持续时间起点。
+func (w *accountWorker) setState(state string) {
+	if state == stateDisconnected {
+		if w.disconnectedAt.Load() == 0 {
+			w.disconnectedAt.Store(time.Now().UnixMilli())
+		}
+	} else {
+		w.disconnectedAt.Store(0)
+	}
+	w.state.Store(state)
+}
+
+// disconnectedSince 返回当前临时断线的起始时间。
+func (w *accountWorker) disconnectedSince() time.Time {
+	value := w.disconnectedAt.Load()
+	if value <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(value).UTC()
+}
+
+func (r *accountRuntime) stateInfo(account Account) (string, time.Time) {
 	if account.Metadata.SessionInvalidated || account.Metadata.SessionExpired {
-		return stateBadCredentials
+		return stateBadCredentials, time.Time{}
 	}
 	r.mu.Lock()
 	worker := r.workers[account.LoginID]
 	r.mu.Unlock()
 	if worker == nil || worker.generation != account.generation {
-		return stateConnecting
+		return stateConnecting, time.Time{}
 	}
-	return worker.state.Load().(string)
+	return worker.state.Load().(string), worker.disconnectedSince()
+}
+
+func (r *accountRuntime) state(account Account) string {
+	state, _ := r.stateInfo(account)
+	return state
 }
 
 func (r *accountRuntime) receive(ctx context.Context, worker *accountWorker, account Account) {
 	if account.Metadata.SessionInvalidated || account.Metadata.SessionExpired {
-		worker.state.Store(stateBadCredentials)
+		worker.setState(stateBadCredentials)
 		return
 	}
 	var refreshNeeded bool
@@ -219,10 +246,10 @@ func (r *accountRuntime) receive(ctx context.Context, worker *accountWorker, acc
 			}
 			switch {
 			case errors.Is(err, errFullSync):
-				worker.state.Store(stateDisconnected)
+				worker.setState(stateDisconnected)
 				continue
 			case errors.Is(err, errReconnect):
-				worker.state.Store(stateDisconnected)
+				worker.setState(stateDisconnected)
 			case line.IsLoggedOut(err):
 				code, _, _ := line.LogoutReason(err)
 				_ = r.invalidate(ctx, worker, &account, code)
@@ -234,7 +261,7 @@ func (r *accountRuntime) receive(ctx context.Context, worker *accountWorker, acc
 		if ctx.Err() != nil || errors.Is(err, errSessionReplaced) {
 			return
 		}
-		worker.state.Store(stateDisconnected)
+		worker.setState(stateDisconnected)
 		if !waitRetry(ctx, backoff) {
 			return
 		}
@@ -242,13 +269,28 @@ func (r *accountRuntime) receive(ctx context.Context, worker *accountWorker, acc
 	}
 }
 
-func (r *accountRuntime) invalidate(ctx context.Context, worker *accountWorker, account *Account, code int) error {
+// invalidateAccount 持久化账号失效状态，并同步当前 worker 的状态。
+// 发送接口和 SSE 接收循环都复用此逻辑，避免认证失效只停留在单条请求上。
+func (r *accountRuntime) invalidateAccount(ctx context.Context, account Account, code int) error {
 	account.Metadata.SessionInvalidated = true
 	account.Metadata.LogoutCode = code
-	if err := r.persistCredentials(ctx, *account); err != nil {
+	if err := r.persistCredentials(ctx, account); err != nil {
 		return err
 	}
-	worker.state.Store(stateBadCredentials)
+	r.mu.Lock()
+	worker := r.workers[account.LoginID]
+	if worker != nil && worker.generation == account.generation {
+		worker.setState(stateBadCredentials)
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *accountRuntime) invalidate(ctx context.Context, worker *accountWorker, account *Account, code int) error {
+	if err := r.invalidateAccount(ctx, *account, code); err != nil {
+		return err
+	}
+	worker.setState(stateBadCredentials)
 	return nil
 }
 
@@ -304,7 +346,7 @@ func (r *accountRuntime) consume(ctx context.Context, worker *accountWorker, acc
 		switch event {
 		case line.SSEEventOpen:
 			connectTimer.Stop()
-			worker.state.Store(stateConnected)
+			worker.setState(stateConnected)
 		case "operation":
 			revision, err := r.recordOperation(ctx, worker, account, cursor.revision, data)
 			if err != nil {

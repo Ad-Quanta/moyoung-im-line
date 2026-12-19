@@ -232,8 +232,11 @@ func IsUnauthorizedStatus(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	// LINE 发送接口会把 HTTP 状态包装成 “server returned error 401”。
 	return strings.Contains(msg, "api error 401") ||
 		strings.Contains(msg, "api error 403") ||
+		strings.Contains(msg, "returned error 401") ||
+		strings.Contains(msg, "returned error 403") ||
 		strings.Contains(msg, "http 401") ||
 		strings.Contains(msg, "http 403") ||
 		strings.Contains(msg, "sse error: 401") ||

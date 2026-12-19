@@ -283,15 +283,21 @@ func (s *Server) whoami(w http.ResponseWriter, r *http.Request) {
 	logins := make([]map[string]any, 0, len(accounts))
 	for _, account := range accounts {
 		state := stateConnecting
+		var disconnectedSince time.Time
 		if s.runtime != nil {
-			state = s.runtime.state(account)
+			state, disconnectedSince = s.runtime.stateInfo(account)
 		} else if account.Metadata.SessionInvalidated || account.Metadata.SessionExpired {
 			state = stateBadCredentials
 		}
-		logins = append(logins, map[string]any{
+		login := map[string]any{
 			"id": account.LoginID, "name": account.DisplayName, "state_event": state,
 			"profile": map[string]string{"name": account.DisplayName},
-		})
+		}
+		if !disconnectedSince.IsZero() {
+			login["state_since"] = disconnectedSince.Format(time.RFC3339Nano)
+			log.Printf("LINE 账号状态 login_id=%s state=%s state_since=%s", account.LoginID, state, disconnectedSince.Format(time.RFC3339Nano))
+		}
+		logins = append(logins, login)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"logins": logins})
 }
